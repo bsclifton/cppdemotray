@@ -1,7 +1,11 @@
 #include "main.h"
 #include "resource.h"
 
+#include <nlohmann/json.hpp>
+
 #include <string>
+
+using json = nlohmann::json;
 
 HWND hTrayDialog;
 NOTIFYICONDATA niData;
@@ -29,6 +33,155 @@ int WINAPI wWinMain(HINSTANCE hInstance,
 
   return static_cast<int>(msg.wParam);
 }
+
+
+
+#include <comdef.h>
+#include <ole2.h>
+#include <stdio.h>
+#include <windows.h>
+#include <sstream>
+#include "ServiceComponent.h"
+
+void AppendToEditControl(HWND hWnd, std::wstring string) {
+  int prev_len = GetWindowTextLength(hWnd) + 1;
+  std::vector<wchar_t> prev_text(prev_len);
+  GetWindowText(hWnd, &prev_text[0], prev_len);
+  std::wstring prev_text_string = &prev_text[0];
+
+  std::wstringstream ss;
+  ss << prev_text_string << "\r\n" << string;
+
+  SetWindowText(hWnd, ss.str().c_str());
+}
+
+int ComCall(HWND hWnd) {
+  HWND txtResults = GetDlgItem(hWnd, IDC_EDIT1);
+
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  if (FAILED(hr)) {
+    std::wstringstream stream;
+
+    stream << L"CoInitializeEx failed: " << hr;
+    AppendToEditControl(txtResults, stream.str());
+    return 1;
+  }
+
+  IServiceComponent* pComponent = NULL;
+  hr = CoCreateInstance(CLSID_ServiceComponent, NULL, CLSCTX_LOCAL_SERVER,
+                        IID_IServiceComponent, (void**)&pComponent);
+
+  if (FAILED(hr)) {
+    std::wstringstream stream;
+
+    stream << L"CoCreateInstance failed: " << hr;
+    _com_error err(hr);
+    stream << L"\r\nError: " << err.ErrorMessage() << "\r\n";
+
+    // Provide specific troubleshooting based on error code
+    if (hr == REGDB_E_CLASSNOTREG || hr == 0x80040154) {
+      stream << L"\r\nTroubleshooting:\r\n"
+         << L"  > Class not registered. Run COMDiagnostics.exe to check "
+         << L"registry.\r\n"
+         << L"  > Make sure service was installed: CppWindowsService.exe "
+         << L"-install\r\n";
+    } else if (hr == CO_E_SERVER_EXEC_FAILURE || hr == 0x80080005) {
+      stream << L"\r\nTroubleshooting:\r\n"
+         << L"  > Server execution failure. Service may have crashed.\r\n"
+         << L"  > Check Event Viewer for service errors.\r\n";
+    } else if (hr == RPC_S_SERVER_UNAVAILABLE || hr == 0x800706BA) {
+      stream << L"\r\nTroubleshooting:\r\n"
+         << L"  > Server unavailable. Is the service running?\r\n"
+         << L"  > Try: net start CppWindowsService\r\n";
+    } else {
+      stream << L"\r\nTroubleshooting:\r\n"
+         << L"  > Check Event Viewer for service errors.\r\n"
+         << L"  > Verify service is running: services.msc\r\n"
+         << L"  > Run COMDiagnostics.exe for detailed diagnostics.\r\n";
+    }
+
+    AppendToEditControl(txtResults, stream.str());
+
+    CoUninitialize();
+    return 1;
+  }
+
+  AppendToEditControl(txtResults, L"Successfully created COM component!\r\n");
+
+  // Call GetServerList
+  BSTR bstrStatus = NULL;
+  std::wstringstream stream2;
+  hr = pComponent->GetServerList(&bstrStatus);
+  if (SUCCEEDED(hr)) {
+    char* lpszText2 = _com_util::ConvertBSTRToString(bstrStatus);
+    std::string demo = std::string(lpszText2);
+    delete[] lpszText2;
+    
+    json json_object;
+
+    try {
+      json_object = json::parse(demo);
+    } catch (json::parse_error& e) {
+      // this just here so we can put breakpoint and inspect `e` inside watch window
+      int i = 444;
+      int j = i;
+    }
+    std::stringstream sstr;
+
+    if (json_object.is_array()) {
+      // parse the top level object
+      for (json::iterator it = json_object.begin(); it != json_object.end();
+           ++it) {
+
+        auto& entry = (*it);
+
+        sstr << entry["name-pretty"] << " (" << entry["name"] << ")" << "\r\n";
+        if (entry["cities"].is_array()) {
+          for (json::iterator city_it = entry["cities"].begin();
+               city_it != entry["cities"].end();
+               ++city_it) {
+            auto& entry2 = (*city_it);
+           /* "name": "eu-cph",
+                "name-pretty": "Copenhagen",
+                "country": "Denmark",
+                "continent": "Europe",
+                "country-iso-code": "DK",
+                "region-precision": "city",
+                "latitude": 12.578964037667108,
+                "longitude": 55.6843928421415,
+                "server-count": 8,*/
+
+            sstr << "- " << entry2["name-pretty"] << " (" << entry2["server-count"] << " servers)" << "\r\n";
+          }
+        }
+        //"name": "eu-dk",
+        /*"name-pretty" : "Denmark",
+        "country" : "Denmark",
+        "continent" : "Europe",
+        "country-iso-code": "DK",
+        "region-precision" : "country",*/
+      }
+    }
+
+    //stream2 << L"GetServerList: " << bstrStatus << "\r\n";
+    std::string parsedascii = sstr.str();
+    std::wstring parsed(parsedascii.begin(), parsedascii.end());
+
+    AppendToEditControl(txtResults, parsed);
+    SysFreeString(bstrStatus);
+  } else {
+    stream2 << L"GetServerList failed: " << hr << "\r\n";
+    AppendToEditControl(txtResults, stream2.str());
+  }
+
+  // Cleanup
+  pComponent->Release();
+  CoUninitialize();
+
+  AppendToEditControl(txtResults, L"COM client test completed successfully!");
+  return 0;
+}
+
 
 int WINAPI EventHandler(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
   switch (uMsg) {
@@ -77,6 +230,10 @@ int WINAPI EventHandler(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         case SWM_STOP:
         case BTN_STOP:
           ServiceStop(hWnd);
+          break;
+
+        case IDC_BUTTON1:
+          ComCall(hWnd);
           break;
       }
       return TRUE;
