@@ -1,13 +1,24 @@
 #include "main.h"
+#include "ServiceComponent.h"
 #include "resource.h"
 
 #include <string>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
+
+#include "rapidjson/document.h"
+#include "rapidjson/error/en.h"
+
+using namespace rapidjson;
 
 HWND hTrayDialog;
 NOTIFYICONDATA niData;
 SC_HANDLE hServiceManager;
 SERVICE_STATUS hServiceStatus;
 HICON hRunningIcon, hStoppedIcon, hPendingIcon;
+
+void AppendCountriesAndCities(HMENU hMenu);
 
 #define SERVICE_NAME L"CppWindowsService"
 #define PROGRAM_NAME L"Cpp Tray Program"
@@ -26,6 +37,8 @@ int WINAPI wWinMain(HINSTANCE hInstance,
     DispatchMessage(&msg);
     UpdateStatus(hTrayDialog);
   }
+
+  CoUninitialize();
 
   return static_cast<int>(msg.wParam);
 }
@@ -78,6 +91,14 @@ int WINAPI EventHandler(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         case BTN_STOP:
           ServiceStop(hWnd);
           break;
+
+        case SWM_SERVERLIST:
+          GetServerList(hWnd);
+          break;
+
+        default:
+          HandleCityClicked(hWnd, wmId- SWM_LOCATIONS);
+          break;
       }
       return TRUE;
     }
@@ -110,6 +131,13 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow) {
   hTrayDialog = CreateDialog(hInstance, MAKEINTRESOURCE(IDD_DIALOG1),
                              HWND_DESKTOP, (DLGPROC)EventHandler);
   if (!hTrayDialog) {
+    return FALSE;
+  }
+
+  HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(hr)) {
+    MessageBox(hTrayDialog, L"CoInitializeEx failed", L"Error",
+               MB_ICONEXCLAMATION);
     return FALSE;
   }
 
@@ -263,6 +291,12 @@ void ShowContextMenu(HWND hWnd) {
       InsertMenu(hMenu, -1, MF_BYPOSITION, SWM_START, L"Start Service");
     }
 
+    if (hServiceStatus.dwCurrentState == SERVICE_RUNNING) {
+      InsertMenu(hMenu, -1, MF_BYPOSITION, SWM_SERVERLIST, L"Get Server List");
+    }
+
+    AppendCountriesAndCities(hMenu);
+
     InsertMenu(hMenu, -1, MF_BYPOSITION, SWM_EXIT, L"Exit");
 
     // Important to make this foreground
@@ -293,7 +327,8 @@ void UpdateStatus(HWND hWnd) {
   }
 
   // Set icon based on status
-  // For more info, see https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_status
+  // For more info, see
+  // https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_status
   switch (hServiceStatus.dwCurrentState) {
     case SERVICE_START_PENDING:
       EnableWindow(hStartButton, FALSE);
@@ -348,4 +383,188 @@ void UpdateStatus(HWND hWnd) {
       }
       break;
   }
+}
+
+//-----------------------------------------------------------------------------
+struct City {
+  int identifier;
+  std::wstring name;
+  std::wstring country;
+  std::wstring address;
+};
+
+struct Country {
+  std::wstring name;
+  std::vector<City> cities;
+};
+
+std::vector<Country> g_CountriesAndCities;
+std::unordered_map<int,std::wstring> g_CityAddressMap;
+
+std::wstring Utf8ToWstring(const std::string& str) {
+  if (str.empty())
+    return L"";
+  int size_needed = MultiByteToWideChar(CP_UTF8, 0, str.c_str(),
+                                        (int)str.length(), nullptr, 0);
+  std::wstring wstrTo(size_needed, 0);
+  MultiByteToWideChar(CP_UTF8, 0, str.c_str(), (int)str.length(), &wstrTo[0],
+                      size_needed);
+  return wstrTo;
+}
+
+std::wstring GetWString(const Value& v, const char* key) {
+  if (!v.HasMember(key))
+    return L"";
+  const auto& val = v[key];
+  if (!val.IsString())
+    return L"";
+  return Utf8ToWstring(val.GetString());
+}
+
+
+std::wstring GetAddress(double lat, double lng) {
+    std::wstringstream wss;
+    wss << lat;
+    wss << L":";
+    wss << lng;
+    return wss.str();
+}
+
+void ParseServerListJSON(const std::wstring& wjson) {
+  g_CountriesAndCities.clear();
+  g_CityAddressMap.clear();
+
+  // std::wstring -> UTF-8
+  int size_needed =
+      WideCharToMultiByte(CP_UTF8, 0, wjson.c_str(), (int)wjson.size(), nullptr,
+                          0, nullptr, nullptr);
+  std::string json_utf8(size_needed, 0);
+  WideCharToMultiByte(CP_UTF8, 0, wjson.c_str(), (int)wjson.size(),
+                      &json_utf8[0], size_needed, nullptr, nullptr);
+
+  Document doc;
+  if (doc.Parse(json_utf8.c_str()).HasParseError()) {
+    size_t offset = doc.GetErrorOffset();
+    printf("JSON parse error at offset %zu: %s\n", offset,
+           GetParseError_En(doc.GetParseError()));
+    return;
+  }
+
+  if (!doc.IsArray())
+    return;
+
+  int current_city_identifier = 0;
+
+  for (const auto& country_json : doc.GetArray()) {
+    Country country;
+    country.name = GetWString(country_json, "name-pretty");
+    if (country_json.HasMember("cities") && country_json["cities"].IsArray()) {
+      for (const auto& city_json : country_json["cities"].GetArray()) {
+        City city;
+        city.identifier = current_city_identifier++;
+        city.name = GetWString(city_json, "name-pretty");
+        city.country = GetWString(city_json, "country");
+        city.address = GetWString(city_json, "name") + L":" +
+                       GetAddress(city_json["latitude"].GetDouble(),
+                                  city_json["longitude"].GetDouble());
+        g_CityAddressMap[city.identifier] = city.address;
+        country.cities.emplace_back(city);
+      }
+    }
+    g_CountriesAndCities.emplace_back(country);
+  }
+}
+
+void ShowHresultError(HWND hWnd, const wchar_t* context, HRESULT hr) {
+  _com_error err(hr);
+
+  std::wstring message;
+  message += context;
+  message += L"\n\nHRESULT: 0x";
+
+  wchar_t hrHex[16];
+  swprintf_s(hrHex, L"%08X", hr);
+  message += hrHex;
+
+  if (err.ErrorMessage()) {
+    message += L"\n\n";
+    message += err.ErrorMessage();
+  }
+
+  MessageBoxW(hWnd, message.c_str(), L"COM error", MB_OK | MB_ICONERROR);
+}
+
+std::wstring FetchServerListString(HWND hWnd) {
+  std::wstring result_string;
+  IDispatch* pDisp = nullptr;
+  auto hr =
+      CoCreateInstance(CLSID_ServiceComponent, nullptr, CLSCTX_LOCAL_SERVER,
+                       IID_IDispatch, (void**)&pDisp);
+  if (FAILED(hr)) {
+    ShowHresultError(hWnd, L"CoCreateInstance(CLSID_ServiceComponent) failed",
+                     hr);
+    return result_string;
+  }
+
+  // DISPID of GetServerList (according to IDL)
+  DISPID dispid = 1;
+
+  DISPPARAMS params = {nullptr, nullptr, 0, 0};
+  VARIANT result;
+  VariantInit(&result);
+
+  hr = pDisp->Invoke(dispid, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD,
+                     &params, &result, nullptr, nullptr);
+  if (FAILED(hr)) {
+    ShowHresultError(hWnd, L"Invoke failed", hr);
+    pDisp->Release();
+    return result_string;
+  }
+
+  if (result.vt == VT_BSTR) {
+    result_string = std::wstring(result.bstrVal, SysStringLen(result.bstrVal));
+    SysFreeString(result.bstrVal);
+  }
+
+  pDisp->Release();
+  return result_string;
+}
+
+void AppendCountriesAndCities(HMENU hMenu) {
+  AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);
+  int counter = 0;
+  for (const auto& country : g_CountriesAndCities) {
+    if (!country.cities.size())
+      continue;
+    HMENU hSubMenu = CreatePopupMenu();
+    if (!hSubMenu)
+      break;
+    for (const auto& city : country.cities) {
+      AppendMenu(hSubMenu, MF_STRING, SWM_LOCATIONS + city.identifier,
+                 city.name.c_str());
+      ++counter;
+    }
+    AppendMenu(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSubMenu),
+               country.name.c_str());
+  }
+  if (counter > 0)
+    AppendMenu(hMenu, MF_SEPARATOR, 0, nullptr);
+}
+
+void GetServerList(HWND hWnd) {
+  auto server_list_string = FetchServerListString(hWnd);
+  if (server_list_string.empty())
+    return;
+
+  ParseServerListJSON(server_list_string);
+}
+
+void HandleCityClicked(HWND hWnd, int city_id) {
+  auto it = g_CityAddressMap.find(city_id);
+  if (it == g_CityAddressMap.end())
+    return;
+
+  auto message = L"Connecting to: " + it->second;
+  MessageBoxW(hWnd, message.c_str(), L"Changing proxy",
+              MB_OK | MB_ICONINFORMATION);
 }
